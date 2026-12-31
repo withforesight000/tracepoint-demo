@@ -1,11 +1,8 @@
-use aya::{
-    Ebpf,
-    maps::{MapData, RingBuf},
-};
-use tokio::{io::unix::AsyncFd, select, signal, sync::mpsc};
+use aya::Ebpf;
+use tokio::{select, signal, sync::mpsc};
 
 use crate::{
-    gateway::ebpf::drain_exec_events,
+    gateway::ebpf::AsyncExecRing,
     infra::presentation::output::{
         ConsoleStatusReporter, print_exec_event, print_invalid_exec_event_size,
         print_shutdown_message, print_startup_notice,
@@ -16,7 +13,6 @@ use crate::{
         port::RuntimeUpdate,
     },
 };
-use tracepoint_demo_common::EXEC_EVENTS_MAP;
 
 pub struct RuntimeLoopConfig<'a> {
     pub startup_watch_pid_groups: &'a [StartupWatchPidGroup],
@@ -41,10 +37,7 @@ pub async fn run(
         config.all_systemd_processes,
     );
 
-    let mut async_ring = AsyncFd::new(RingBuf::try_from(
-        ebpf.take_map(EXEC_EVENTS_MAP)
-            .ok_or_else(|| anyhow::anyhow!("map not found"))?,
-    )?)?;
+    let mut async_ring = AsyncExecRing::from_ebpf(ebpf)?;
 
     if !config.has_monitors {
         return run_plain_event_loop(&mut async_ring).await;
@@ -52,11 +45,8 @@ pub async fn run(
 
     loop {
         select! {
-            res = async_ring.readable_mut() => {
-                let mut guard = res?;
-                let ring = guard.get_inner_mut();
-                drain_exec_events(ring, |event| print_exec_event(&event), print_invalid_exec_event_size);
-                guard.clear_ready();
+            res = async_ring.drain_ready(|event| print_exec_event(&event), print_invalid_exec_event_size) => {
+                res?;
             }
 
             maybe_update = update_rx.recv() => {
@@ -75,14 +65,11 @@ pub async fn run(
     Ok(())
 }
 
-async fn run_plain_event_loop(async_ring: &mut AsyncFd<RingBuf<MapData>>) -> anyhow::Result<()> {
+async fn run_plain_event_loop(async_ring: &mut AsyncExecRing) -> anyhow::Result<()> {
     loop {
         select! {
-            res = async_ring.readable_mut() => {
-                let mut guard = res?;
-                let ring = guard.get_inner_mut();
-                drain_exec_events(ring, |event| print_exec_event(&event), print_invalid_exec_event_size);
-                guard.clear_ready();
+            res = async_ring.drain_ready(|event| print_exec_event(&event), print_invalid_exec_event_size) => {
+                res?;
             }
 
             _ = signal::ctrl_c() => {
