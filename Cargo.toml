@@ -27,7 +27,7 @@ clap = { version = "4.6", default-features = false, features = ["std"] }
 env_logger = { version = "0.11", default-features = false }
 libc = { version = "0.2", default-features = false }
 log = { version = "0.4", default-features = false }
-tokio = { version = "1.51", default-features = false }
+tokio = { version = "1.54", default-features = false }
 which = { version = "8.0", default-features = false }
 
 [profile.release.package.tracepoint-demo-ebpf]

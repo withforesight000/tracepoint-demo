@@ -299,7 +299,49 @@ pub fn seed_proc_state_direct(ebpf: &mut Ebpf, pids: &[u32], flags: u32) -> anyh
     Ok(())
 }
 
-type WatchPidsAndRing = (UserHashMap<MapData, u32, u32>, AsyncFd<RingBuf<MapData>>);
+/// Owns the ring and its readiness registration together, without exposing the inner `AsyncFd`.
+///
+/// Callers cannot replace the registered map through a mutable reference:
+/// ```compile_fail
+/// use tracepoint_demo::gateway::ebpf::AsyncExecRing;
+/// fn replaceable_inner(ring: &mut AsyncExecRing) {
+///     let _ = ring.inner.get_mut();
+/// }
+/// ```
+pub struct AsyncExecRing {
+    inner: AsyncFd<RingBuf<MapData>>,
+}
+
+impl AsyncExecRing {
+    pub fn from_ebpf(ebpf: &mut Ebpf) -> anyhow::Result<Self> {
+        let ring = RingBuf::try_from(
+            ebpf.take_map(EXEC_EVENTS_MAP)
+                .ok_or_else(|| anyhow::anyhow!("map not found"))?,
+        )?;
+        // SAFETY: RingBuf<MapData> owns its map FD and always returns that same FD.
+        // This wrapper never exposes its AsyncFd or RingBuf; draining only advances
+        // the consumer, and AsyncFd deregisters before dropping the owned ring.
+        let inner = unsafe { AsyncFd::register(ring) }.map_err(std::io::Error::from)?;
+        Ok(Self { inner })
+    }
+
+    pub async fn drain_ready<TEvent, TInvalid>(
+        &mut self,
+        on_event: TEvent,
+        on_invalid_size: TInvalid,
+    ) -> std::io::Result<()>
+    where
+        TEvent: FnMut(ExecEvent),
+        TInvalid: FnMut(usize, usize),
+    {
+        let mut guard = self.inner.readable_mut().await?;
+        drain_exec_events(guard.get_inner_mut(), on_event, on_invalid_size);
+        guard.clear_ready();
+        Ok(())
+    }
+}
+
+type WatchPidsAndRing = (UserHashMap<MapData, u32, u32>, AsyncExecRing);
 
 pub fn build_watch_pids_and_ring(
     ebpf: &mut Ebpf,
@@ -313,11 +355,7 @@ pub fn build_watch_pids_and_ring(
         watch_pids.insert(pid, flags, 0)?;
     }
 
-    let ring_map = ebpf
-        .take_map(EXEC_EVENTS_MAP)
-        .ok_or_else(|| anyhow::anyhow!("map not found"))?;
-    let ring = RingBuf::try_from(ring_map)?;
-    let async_ring = AsyncFd::new(ring)?;
+    let async_ring = AsyncExecRing::from_ebpf(ebpf)?;
 
     Ok((watch_pids, async_ring))
 }
